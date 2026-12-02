@@ -8,11 +8,14 @@ A Python library and CLI for keyless signing and verification of
 
 ## Features
 
-- **Keyless signing** — no long-lived secrets to manage; signs using short-lived certificates from CI/CD OIDC identity
+- **Sigstore keyless signing** — no long-lived secrets to manage; signs using short-lived certificates from CI/CD OIDC identity (default)
+- **EC key signing** — sign with elliptic curve private keys (secp256r1, secp384r1, secp521r1) for air-gapped environments
+- **Certificate signing** — sign with X.509 certificates and chain-of-trust validation for enterprise PKI environments
 - **SLSA provenance** — links Agent Cards to their source repository, commit SHA, and build workflow
 - **Identity verification** — enforces signer identity, repository, and workflow constraints
 - **Private instance support** — works with [Trusted Artifact Signer (TAS)](https://docs.redhat.com/en/documentation/red_hat_trusted_artifact_signer) deployments via `--instance` or `--trust_config`
 - **Agent Card serving** — serves signed Agent Cards at A2A well-known endpoints for testing
+- **OpenTelemetry tracing** — optional distributed tracing support via `pip install rh-sigstore-a2a[otel]`
 
 ## Installation
 
@@ -44,23 +47,54 @@ sigstore-a2a verify signed-agent-card.json \
   --repository owner/repo
 ```
 
+### Sign with an EC Key
+
+For air-gapped or enterprise environments without Sigstore OIDC:
+
+```bash
+openssl ecparam -genkey -name prime256v1 -noout -out private.pem
+openssl ec -in private.pem -pubout -out public.pem
+
+sigstore-a2a sign key agent-card.json --private-key private.pem
+sigstore-a2a verify key agent-card.signed.json --public-key public.pem
+```
+
+### Sign with a Certificate
+
+For environments using X.509 PKI:
+
+```bash
+sigstore-a2a sign certificate agent-card.json \
+  --private-key private.pem --signing-cert cert.pem --cert-chain ca.pem
+sigstore-a2a verify certificate agent-card.signed.json --cert-chain ca.pem
+```
+
 ### Library Usage
 
 ```python
-from sigstore_a2a.signer import AgentCardSigner
-from sigstore_a2a.verifier import AgentCardVerifier
-from sigstore_a2a.provenance import ProvenanceBuilder
+from pathlib import Path
+from sigstore_a2a.signing import SigningConfig
+from sigstore_a2a.verifying import VerifyingConfig
 
-# Sign (requires OIDC credentials from CI/CD)
-signer = AgentCardSigner(use_ambient_credentials=True)
-provenance = ProvenanceBuilder().build_provenance("agent-card.json")
-signed_card = signer.sign_agent_card("agent-card.json", provenance_bundle=provenance)
+# --- EC key ---
+signed = SigningConfig().use_elliptic_key_signer(private_key=Path("private.pem")).sign_card("agent-card.json")
+result = VerifyingConfig().use_elliptic_key_verifier(public_key=Path("public.pem")).verify(signed)
 
-# Verify
-verifier = AgentCardVerifier()
-result = verifier.verify_signed_card(signed_card)
-if result.valid:
-    print(f"Valid: signed by {result.identity}")
+# --- Certificate ---
+signed = (
+    SigningConfig()
+    .use_certificate_signer(private_key=Path("key.pem"), signing_cert=Path("cert.pem"), cert_chain=[Path("ca.pem")])
+    .sign_card("agent-card.json")
+)
+result = VerifyingConfig().use_certificate_verifier(cert_chain=[Path("ca.pem")]).verify(signed)
+
+# --- Sigstore keyless (default) ---
+signed = SigningConfig().use_sigstore_signer(use_ambient_credentials=True).sign_card("agent-card.json")
+result = (
+    VerifyingConfig()
+    .use_sigstore_verifier(identity="dev@example.com", oidc_issuer="https://accounts.google.com")
+    .verify(signed)
+)
 ```
 
 ## Trusted Artifact Signer (TAS) Integration
@@ -104,8 +138,13 @@ template. Note that `--staging`, `--instance`, and `--trust_config` are mutually
 
 ## CLI Reference
 
+The CLI uses subcommands under `sign` and `verify` to select the signing method.
+If no method is specified, Sigstore keyless signing is used by default.
+
 ```
-sigstore-a2a sign <agent-card> [OPTIONS]
+sigstore-a2a sign [sigstore|key|certificate] <agent-card> [OPTIONS]
+
+sign sigstore (DEFAULT):
   --output, -o PATH       Output path for signed Agent Card
   --staging               Use Sigstore staging environment
   --instance URL          Sigstore instance URL (TUF-bootstrapped)
@@ -117,7 +156,21 @@ sigstore-a2a sign <agent-card> [OPTIONS]
   --repository REPO       Override repository for provenance
   --commit_sha SHA        Override commit SHA for provenance
 
-sigstore-a2a verify <signed-card> [OPTIONS]
+sign key:
+  --private-key PATH      PEM EC private key (required)
+  --output, -o PATH       Output path
+  --provenance            Include SLSA provenance
+
+sign certificate:
+  --private-key PATH      PEM EC private key (required)
+  --signing-cert PATH     PEM signing certificate (required)
+  --cert-chain PATH       PEM trust chain (repeatable)
+  --output, -o PATH       Output path
+  --provenance            Include SLSA provenance
+
+sigstore-a2a verify [sigstore|key|certificate] <signed-card> [OPTIONS]
+
+verify sigstore (DEFAULT):
   --staging               Use Sigstore staging environment
   --instance URL          Sigstore instance URL (TUF-bootstrapped)
   --trust_config PATH     Path to ClientTrustConfig JSON
@@ -126,6 +179,13 @@ sigstore-a2a verify <signed-card> [OPTIONS]
   --repository REPO       Required repository constraint
   --workflow NAME         Required workflow name constraint
 
+verify key:
+  --public-key PATH       PEM EC public key (required)
+
+verify certificate:
+  --cert-chain PATH       PEM trust chain (repeatable)
+  --san-uri URI           Expected SAN URI (repeatable)
+
 sigstore-a2a trust-instance <root-file> --instance URL
   Bootstrap TUF trust for a private Sigstore instance.
 
@@ -133,6 +193,8 @@ sigstore-a2a serve <signed-card> [OPTIONS]
   --host HOST             Host to bind to (default: 127.0.0.1)
   --port PORT             Port to bind to (default: 8080)
   --staging               Use Sigstore staging environment
+  --public-key PATH       PEM EC public key (EC key verification)
+  --cert-chain PATH       PEM trust chain (certificate verification)
   --no-verify             Skip signature verification on startup
 ```
 
