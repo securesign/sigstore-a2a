@@ -15,148 +15,112 @@
 name: Release
 
 on:
-  # Tag-triggered releases are handled by rh-release.yml for the downstream
-  # rh-sigstore-a2a package. This upstream workflow is retained for manual use only.
-  #
-  # push:
-  #   tags:
-  #     - "v[0-9]+.[0-9]+.[0-9]+"
-  #     - "v[0-9]+.[0-9]+.[0-9]+-*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Git tag to build and publish (e.g. v1.0.1)"
-        required: true
-        type: string
+  push:
+    tags:
+      - 'v*'
 
-permissions: {}
+permissions:
+  contents: write
+  id-token: write  # Required for Sigstore OIDC
 
 jobs:
-  build:
-    name: Build distribution
+  release:
+    name: Create Release
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-    steps:
-      - name: Determine ref
-        id: ref
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "ref=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=${{ github.ref }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.ref.outputs.ref }}
-          persist-credentials: false
-
-      - name: Extract version from tag
-        id: version
-        run: |
-          tag="${{ steps.ref.outputs.ref }}"
-          version="${tag#refs/tags/v}"
-          version="${version#v}"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-
-      - name: Verify version consistency
-        run: |
-          tag_version="${{ steps.version.outputs.version }}"
-          pkg_version=$(python -c "
-          import re
-          with open('sigstore_a2a/__init__.py') as f:
-              match = re.search(r'__version__\s*=\s*\"([^\"]+)\"', f.read())
-              print(match.group(1))
-          ")
-          if [ "${tag_version}" != "${pkg_version}" ]; then
-            echo "::error::Tag version (${tag_version}) does not match package version (${pkg_version})"
-            exit 1
-          fi
-
-      - name: Set up Hatch
-        uses: pypa/hatch@f647ed70d49adb885f53a27d1c7f5bdaeacf2c60 # install branch
-
-      - name: Build artifacts
-        run: hatch build
-
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: dist
-          path: dist/
-          if-no-files-found: error
-          retention-days: 5
-
-  # NOTE: PyPI publishing for the downstream rh-sigstore-a2a package is handled
-  # by rh-release.yml. This job is disabled to prevent accidental publishing
-  # to the upstream sigstore-a2a PyPI project from the downstream fork.
-  #
-  # publish:
-  #   name: Publish to PyPI
-  #   needs: [build]
-  #   ...
-
-  create_github_release:
-    name: Create GitHub Release
-    needs: [build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: dist
-          path: dist/
-      - uses: softprops/action-gh-release@e598afbe1493e6b1bafb1f389cabb956eab91231 # v3.0.3
-        with:
-          draft: false
-          prerelease: ${{ contains(github.ref_name, 'rc') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') }}
-          files: |
-            dist/*
-          generate_release_notes: true
-
-  build_and_push_container:
-    name: Build and Push Docker Image
-    needs: [build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-      packages: write
+    
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build image
-        id: build_image
-        uses: redhat-actions/buildah-build@719e3c40d8af9790c23eca13f7daa339f2867034 # v3.1.0
+          python-version: '3.13'
+
+      - name: Install UV
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          containerfiles: |
-            ./Containerfile
-          image: sigstore/sigstore-a2a
-          tags: "latest ${{ github.ref_name }}"
-          archs: amd64
-          oci: false
-      - name: Push image to GHCR
-        uses: redhat-actions/push-to-registry@94ade333c38ecc0e60e94785125d9a52ca423b37 # v3.0.0
-        id: push
+          version: "latest"
+
+      - name: Cache UV dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          image: ${{ steps.build_image.outputs.image }}
-          tags: ${{ steps.build_image.outputs.tags }}
-          registry: ghcr.io
-      - name: Generate artifact attestation
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+          path: |
+            ~/.cache/uv
+            %LOCALAPPDATA%\uv\cache
+          key: ${{ runner.os }}-uv-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-
+
+      - name: Install dependencies
+        run: |
+          uv sync --prerelease=allow
+
+      - name: Build package
+        run: |
+          uv build
+
+      - name: Sign GeoRoute Agent Card
+        env:
+          UV_PRERELEASE: allow
+        run: |
+          uv run sigstore-a2a sign examples/georoute-agent.json \
+            --output signed-georoute-agent.json \
+            --repository ${{ github.repository }}
+
+      - name: Sign Data Analysis Agent Card
+        env:
+          UV_PRERELEASE: allow
+        run: |
+          uv run sigstore-a2a sign examples/data-analysis-agent.json \
+            --output signed-data-analysis-agent.json \
+            --repository ${{ github.repository }}
+
+      - name: Verify GeoRoute Agent Card
+        env:
+          UV_PRERELEASE: allow
+        run: |
+          uv run sigstore-a2a verify signed-georoute-agent.json \
+            --repository ${{ github.repository }} \
+            --workflow "${{ github.workflow }}"
+
+      - name: Verify Data Analysis Agent Card
+        env:
+          UV_PRERELEASE: allow
+        run: |
+          uv run sigstore-a2a verify signed-data-analysis-agent.json \
+            --repository ${{ github.repository }} \
+            --workflow "${{ github.workflow }}"
+
+      - name: Generate changelog
+        id: changelog
+        run: |
+          echo "## Release Notes" > CHANGELOG.md
+          echo "" >> CHANGELOG.md
+          echo "This release includes cryptographically signed example Agent Cards demonstrating the sigstore-a2a signing process." >> CHANGELOG.md
+          echo "" >> CHANGELOG.md
+          echo "### Verification" >> CHANGELOG.md
+          echo "To verify the signed Agent Cards:" >> CHANGELOG.md
+          echo "\`\`\`bash" >> CHANGELOG.md
+          echo "sigstore-a2a verify signed-georoute-agent.json --repository ${{ github.repository }}" >> CHANGELOG.md
+          echo "sigstore-a2a verify signed-data-analysis-agent.json --repository ${{ github.repository }}" >> CHANGELOG.md
+          echo "\`\`\`" >> CHANGELOG.md
+          echo "" >> CHANGELOG.md
+          echo "### Files" >> CHANGELOG.md
+          echo "- \`signed-georoute-agent.json\` - Signed GeoRoute Agent Card" >> CHANGELOG.md
+          echo "- \`signed-data-analysis-agent.json\` - Signed Data Analysis Agent Card" >> CHANGELOG.md
+          echo "- Distribution packages in the Assets section below" >> CHANGELOG.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          subject-name: ghcr.io/sigstore/sigstore-a2a
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, 'rc') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'alpha') }}
+          body_path: CHANGELOG.md
+          files: |
+            dist/*
+            signed-georoute-agent.json
+            signed-data-analysis-agent.json
+          generate_release_notes: true
