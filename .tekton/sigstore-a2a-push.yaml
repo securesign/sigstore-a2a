@@ -22,7 +22,7 @@ spec:
   - name: revision
     value: '{{revision}}'
   - name: release-version
-    value: "1.5.0"
+    value: "1.5.2"
   - name: output-image
     value: quay.io/securesign/sigstore-a2a:{{revision}}
   - name: dockerfile
